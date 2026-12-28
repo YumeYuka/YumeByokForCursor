@@ -13,7 +13,7 @@ mod providers;
 
 use std::process::ExitCode;
 
-use patch::{EffortScope, PatchKind, PatchOptions, Patcher};
+use patch::{EffortScope, EffortState, PatchKind, PatchOptions, Patcher, ProtocolState};
 use paths::Paths;
 use providers::{Provider, ProviderBook};
 
@@ -163,13 +163,27 @@ fn cmd_apply(paths: &Paths, flags: &Flags) -> Result<(), String> {
 fn apply_patches(paths: &Paths, options: &PatchOptions, kinds: &[PatchKind]) -> Result<(), String> {
     let backup_dir = paths.js_backup_dir();
     let patcher = Patcher::new(options, &backup_dir);
+    let bundles = paths.bundles();
+    if bundles.is_empty() {
+        return Err("未找到可补丁的 JS bundle（Cursor 版本是否支持？）".into());
+    }
+
+    let needs_protocol = kinds.iter().any(|kind| *kind == PatchKind::Protocol);
+    let needs_effort = kinds.iter().any(|kind| *kind == PatchKind::Effort);
+    if needs_protocol && !bundles.iter().any(|bundle| patcher.status(bundle).protocol != ProtocolState::Unknown)
+    {
+        return Err("当前安装里没有可识别的 protocol 锚点".into());
+    }
+    if needs_effort && !bundles.iter().any(|bundle| patcher.status(bundle).effort != EffortState::Unknown) {
+        return Err("当前安装里没有可识别的 effort 锚点".into());
+    }
 
     println!("安装目录: {}", paths.app_dir.display());
     println!("补丁: {:?}", kinds);
     let mut changed = 0;
     let mut failed = false;
 
-    for bundle in paths.bundles() {
+    for bundle in bundles {
         println!();
         println!("[{}]", bundle.tag);
         let outcome = patcher.apply(&bundle, kinds);

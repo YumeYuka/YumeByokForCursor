@@ -1,7 +1,10 @@
-//! 两个扩展 bundle 的补丁：协议选择、思考等级。
+//! Cursor agent bundle 补丁：协议选择、思考等级。
 //!
-//! 全部基于固定锚点字符串定位，不引入正则依赖。锚点由 3.30.14 实测得到；
-//! 版本变化后匹配不到会报 `Unknown`，不会破坏文件。
+//! 基于固定锚点字符串定位，不引入正则依赖。支持：
+//! - 3.30.x：`cursor-agent-exec` / `cursor-local-agent-runtime` 的 `dist/main.js`
+//! - 3.36+：`cursor-agent-host` 里带锚点的 webpack chunk 与 `daemon.cjs`
+//!
+//! 安装目录内按内容发现目标文件；单文件缺锚点时跳过该补丁类型，不写入。
 
 use std::path::Path;
 
@@ -12,6 +15,24 @@ use crate::paths::Bundle;
 const PROTOCOL_TAIL: &str = r##".includes("codex")?"responses":"chat_completions""##;
 const PROTOCOL_MARKER: &str = r##".includes("codex")||"##;
 const PROTOCOL_HOST_ANCHOR: &str = r##"(t??"").includes(""##;
+
+/// 3.36+ agent-host：`apiBackend` 默认 `responses`，按 `baseUrl` 主机名强制走 Responses
+const PROTOCOL_V2_SIGNATURE: &str =
+    r##"e.apiBackend??"responses",i=function(e,t){return"chat_completions"===t?(0,ae.O0)(e,!0):(0,ae.O$)(e)}"##;
+const PROTOCOL_V2_HOST_PROBE: &str = r##"baseUrl??"").includes(""##;
+
+/// 3.36+ agent-host chunk：匿名 matcher + gpt-5 判定
+const MODERN_CHUNK_EFFORT_OUTER: &str =
+    "return function(e){const t=function(e){let t=e.trim().toLowerCase()";
+const MODERN_CHUNK_EFFORT_END: &str = "}(e.id)}";
+const GPT5_EFFORT_TEST: &str = r"if(/^gpt-5(?:\.\d+)?$/u.test(";
+
+/// 3.36+ daemon：具名 effort 解析
+const MODERN_DAEMON_RESOLVER: &str = "function resolveNativeEffortCapability(modelId)";
+const MODERN_DAEMON_GPT5_BODY: &str =
+    r"if(/^gpt-5(?:\.\d+)?$/u.test(normalized))return OPENAI_GPT5_EFFORT";
+const EFFORT_GATE_DAEMON_PRISTINE: &str = "model.extendedCapabilitiesDetected===true?family.effort:void 0";
+const EFFORT_GATE_DAEMON_PATCHED: &str = "family.effort";
 
 /// 思考等级：档位常量 `const <spec>={param:"reasoning_effort",values:[...],defaultValue:"medium"}`
 /// 前缀停在 `values:[` 之后，`values_start` 正好落在第一个值的引号上
@@ -125,7 +146,7 @@ impl PatchKind {
 
 #[derive(Debug)]
 pub struct BundleStatus {
-    pub tag: &'static str,
+    pub tag: String,
     pub path: std::path::PathBuf,
     pub exists: bool,
     pub protocol: ProtocolState,
@@ -135,8 +156,7 @@ pub struct BundleStatus {
 
 #[derive(Debug)]
 pub struct BundleOutcome {
-    #[allow(dead_code)]
-    pub tag: &'static str,
+    pub tag: String,
     pub protocol: ProtocolState,
     pub effort: EffortState,
     pub changed: bool,
@@ -157,7 +177,7 @@ impl<'a> Patcher<'a> {
     pub fn status(&self, bundle: &Bundle) -> BundleStatus {
         if !bundle.exists() {
             return BundleStatus {
-                tag: bundle.tag,
+                tag: bundle.tag.clone(),
                 path: bundle.path.clone(),
                 exists: false,
                 protocol: ProtocolState::Unknown,
@@ -170,7 +190,7 @@ impl<'a> Patcher<'a> {
             Ok(text) => text,
             Err(_) => {
                 return BundleStatus {
-                    tag: bundle.tag,
+                    tag: bundle.tag.clone(),
                     path: bundle.path.clone(),
                     exists: true,
                     protocol: ProtocolState::Unknown,
@@ -181,7 +201,7 @@ impl<'a> Patcher<'a> {
         };
 
         BundleStatus {
-            tag: bundle.tag,
+            tag: bundle.tag.clone(),
             path: bundle.path.clone(),
             exists: true,
             protocol: detect_protocol(&text),
@@ -192,7 +212,7 @@ impl<'a> Patcher<'a> {
 
     pub fn apply(&self, bundle: &Bundle, kinds: &[PatchKind]) -> BundleOutcome {
         let mut outcome = BundleOutcome {
-            tag: bundle.tag,
+            tag: bundle.tag.clone(),
             protocol: ProtocolState::Unknown,
             effort: EffortState::Unknown,
             changed: false,
@@ -231,8 +251,7 @@ impl<'a> Patcher<'a> {
                 }
                 ProtocolOutcome::AnchorMissing => {
                     outcome.protocol = ProtocolState::Unknown;
-                    outcome.error = Some("protocol 未匹配到原始代码，版本结构可能已变化".into());
-                    return outcome;
+                    outcome.notes.push("protocol 无锚点，跳过".into());
                 }
             }
         } else {
@@ -252,8 +271,7 @@ impl<'a> Patcher<'a> {
                 }
                 EffortOutcome::AnchorMissing => {
                     outcome.effort = EffortState::Unknown;
-                    outcome.error = Some("effort 未匹配到原始代码，版本结构可能已变化".into());
-                    return outcome;
+                    outcome.notes.push("effort 无锚点，跳过".into());
                 }
             }
         } else {
@@ -336,10 +354,17 @@ enum ProtocolOutcome {
 }
 
 fn apply_protocol(text: &str, host: &str) -> ProtocolOutcome {
-    match detect_protocol(text) {
+    match protocol_flavor(text) {
+        Some(ProtocolFlavor::Legacy) => apply_protocol_legacy(text, host),
+        Some(ProtocolFlavor::V2) => apply_protocol_v2(text, host),
+        None => ProtocolOutcome::AnchorMissing,
+    }
+}
+
+fn apply_protocol_legacy(text: &str, host: &str) -> ProtocolOutcome {
+    match detect_protocol_legacy(text) {
         ProtocolState::Unknown => return ProtocolOutcome::AnchorMissing,
         ProtocolState::Patched => {
-            // host 换了要重写；否则原样返回
             return match retarget_host(text, host) {
                 Some(next) => ProtocolOutcome::Changed { text: next, note: "protocol 已更新 host".into() },
                 None => ProtocolOutcome::Already,
@@ -361,7 +386,70 @@ fn apply_protocol(text: &str, host: &str) -> ProtocolOutcome {
     let from = &text[ident_start..tail_at + PROTOCOL_TAIL.len()];
     let to = format!(r#"{ident}.includes("codex")||(t??"").includes("{host}")?"responses":"chat_completions""#);
 
-    ProtocolOutcome::Changed { text: text.replacen(from, &to, 1), note: "protocol 已修补".into() }
+    ProtocolOutcome::Changed { text: text.replacen(from, &to, 1), note: "protocol 已修补 (legacy)".into() }
+}
+
+fn apply_protocol_v2(text: &str, host: &str) -> ProtocolOutcome {
+    match detect_protocol_v2(text) {
+        ProtocolState::Unknown => return ProtocolOutcome::AnchorMissing,
+        ProtocolState::Patched => {
+            return match retarget_host_v2(text, host) {
+                Some(next) => ProtocolOutcome::Changed { text: next, note: "protocol 已更新 host (v2)".into() },
+                None => ProtocolOutcome::Already,
+            };
+        }
+        ProtocolState::Pristine => {}
+    }
+
+    let mut out = text.to_string();
+    let mut changed = false;
+    let replacements = protocol_v2_replacements(host);
+    for (from, to) in replacements {
+        if out.contains(&from) {
+            out = out.replace(&from, &to);
+            changed = true;
+        }
+    }
+    if !changed {
+        return ProtocolOutcome::AnchorMissing;
+    }
+    ProtocolOutcome::Changed { text: out, note: "protocol 已修补 (v2)".into() }
+}
+
+fn protocol_v2_replacements(host: &str) -> Vec<(String, String)> {
+    vec![
+        (
+            r#"r=e.apiBackend??"responses""#.into(),
+            format!(r#"r=(e.baseUrl??"").includes("{host}")?"responses":e.apiBackend??"responses""#),
+        ),
+        (
+            r#"o=t.apiBackend??"responses""#.into(),
+            format!(r#"o=(t.baseUrl??"").includes("{host}")?"responses":t.apiBackend??"responses""#),
+        ),
+        (
+            r#"apiBackend:r.model.endpoint.apiBackend??"responses""#.into(),
+            format!(
+                r#"apiBackend:(r.model.endpoint.baseUrl??"").includes("{host}")?"responses":r.model.endpoint.apiBackend??"responses""#
+            ),
+        ),
+        (
+            r#"sn(e.apiBackend??"responses")"#.into(),
+            format!(r#"sn((e.baseUrl??"").includes("{host}")?"responses":e.apiBackend??"responses")"#),
+        ),
+    ]
+}
+
+fn retarget_host_v2(text: &str, host: &str) -> Option<String> {
+    let anchor_at = text.find(PROTOCOL_V2_HOST_PROBE)?;
+    let value_start = anchor_at + PROTOCOL_V2_HOST_PROBE.len();
+    let value_end = value_start + text[value_start..].find('"')?;
+    let current = &text[value_start..value_end];
+    if current == host {
+        return None;
+    }
+    let from = format!(r#"baseUrl??"").includes("{current}")"#);
+    let to = format!(r#"baseUrl??"").includes("{host}")"#);
+    Some(text.replace(&from, &to))
 }
 
 fn retarget_host(text: &str, host: &str) -> Option<String> {
@@ -413,7 +501,7 @@ struct EffortLayout {
 ///
 /// 关键点：`function <matcher>(e){` 在 bundle 里可能有十几处重名（压缩后的短名），
 /// 必须从档位常量之后开始定位，不能从头 `find`。
-fn parse_effort(text: &str) -> Option<EffortLayout> {
+fn parse_effort_legacy(text: &str) -> Option<EffortLayout> {
     let spec_prefix_at = text.find(EFFORT_SPEC_PREFIX)?;
     let const_at = text[..spec_prefix_at].rfind("const ")?;
     let spec_start = const_at + "const ".len();
@@ -454,7 +542,16 @@ enum EffortOutcome {
 }
 
 fn apply_effort(text: &str, options: &PatchOptions) -> EffortOutcome {
-    let layout = match parse_effort(text) {
+    match effort_flavor(text) {
+        Some(EffortFlavor::Legacy) => apply_effort_legacy(text, options),
+        Some(EffortFlavor::ModernChunk) => apply_effort_modern_chunk(text, options),
+        Some(EffortFlavor::ModernDaemon) => apply_effort_modern_daemon(text, options),
+        None => EffortOutcome::AnchorMissing,
+    }
+}
+
+fn apply_effort_legacy(text: &str, options: &PatchOptions) -> EffortOutcome {
+    let layout = match parse_effort_legacy(text) {
         Some(layout) => layout,
         None => return EffortOutcome::AnchorMissing,
     };
@@ -463,7 +560,7 @@ fn apply_effort(text: &str, options: &PatchOptions) -> EffortOutcome {
         EffortScope::All => EffortState::All,
         EffortScope::Prefix => EffortState::Prefix,
     };
-    let desired_body = build_body(&layout.inner, &layout.spec, options);
+    let desired_body = build_body("t", &layout.spec, options);
 
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
@@ -510,18 +607,18 @@ fn apply_effort(text: &str, options: &PatchOptions) -> EffortOutcome {
 }
 
 /// 只生成函数体的后半段（`<inner>` 之后的部分），与 `EffortLayout::body` 语义一致。
-fn build_body(inner: &str, spec: &str, options: &PatchOptions) -> String {
-    let _ = inner;
+fn build_body(test_var: &str, spec: &str, options: &PatchOptions) -> String {
+    let test_var = if test_var.is_empty() { "t" } else { test_var };
     match options.scope {
         EffortScope::All => {
             if options.exclude.trim().is_empty() {
                 format!("return {spec}")
             } else {
-                format!("if(!/^(?:{})/u.test(t))return {spec}", options.exclude)
+                format!("if(!/^(?:{})/u.test({test_var}))return {spec}", options.exclude)
             }
         }
         EffortScope::Prefix => format!(
-            r#"if(/^gpt-5(?:\.\d+)?$/u.test(t)||/^(?:{})/u.test(t))return {spec}"#,
+            r#"if(/^gpt-5(?:\.\d+)?$/u.test({test_var})||/^(?:{})/u.test({test_var}))return {spec}"#,
             options.prefixes
         ),
     }
@@ -572,7 +669,23 @@ fn rewrite_values(text: &str, spec: &str, values: &[String]) -> Option<(usize, u
 
     Some((values_start, values_end, replacement))
 }
-pub fn detect_protocol(text: &str) -> ProtocolState {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProtocolFlavor {
+    Legacy,
+    V2,
+}
+
+fn protocol_flavor(text: &str) -> Option<ProtocolFlavor> {
+    if text.contains(PROTOCOL_TAIL) || text.contains(PROTOCOL_MARKER) {
+        return Some(ProtocolFlavor::Legacy);
+    }
+    if text.contains(PROTOCOL_V2_SIGNATURE) || text.contains(PROTOCOL_V2_HOST_PROBE) {
+        return Some(ProtocolFlavor::V2);
+    }
+    None
+}
+
+fn detect_protocol_legacy(text: &str) -> ProtocolState {
     if text.contains(PROTOCOL_TAIL) {
         ProtocolState::Pristine
     } else if text.contains(PROTOCOL_MARKER) {
@@ -582,11 +695,249 @@ pub fn detect_protocol(text: &str) -> ProtocolState {
     }
 }
 
+fn detect_protocol_v2(text: &str) -> ProtocolState {
+    if text.contains(PROTOCOL_V2_HOST_PROBE) {
+        ProtocolState::Patched
+    } else if text.contains(PROTOCOL_V2_SIGNATURE) || text.contains(r#"apiBackend??"responses""#) {
+        ProtocolState::Pristine
+    } else {
+        ProtocolState::Unknown
+    }
+}
+
+pub fn detect_protocol(text: &str) -> ProtocolState {
+    match protocol_flavor(text) {
+        Some(ProtocolFlavor::Legacy) => detect_protocol_legacy(text),
+        Some(ProtocolFlavor::V2) => detect_protocol_v2(text),
+        None => ProtocolState::Unknown,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EffortFlavor {
+    Legacy,
+    ModernChunk,
+    ModernDaemon,
+}
+
+fn effort_flavor(text: &str) -> Option<EffortFlavor> {
+    if text.contains(MODERN_DAEMON_RESOLVER) && text.contains(MODERN_DAEMON_GPT5_BODY) {
+        return Some(EffortFlavor::ModernDaemon);
+    }
+    if text.contains(MODERN_CHUNK_EFFORT_OUTER) && text.contains(GPT5_EFFORT_TEST) {
+        return Some(EffortFlavor::ModernChunk);
+    }
+    if let Some(spec) = reasoning_effort_spec_name(text) {
+        if text.contains(&format!("return {spec}"))
+            && !text.contains(GPT5_EFFORT_TEST)
+            && !text.contains(MODERN_CHUNK_EFFORT_OUTER)
+            && !text.contains("};function ")
+        {
+            return Some(EffortFlavor::ModernChunk);
+        }
+    }
+    if parse_effort_legacy(text).is_some() {
+        return Some(EffortFlavor::Legacy);
+    }
+    None
+}
+
 pub fn detect_effort(text: &str) -> EffortState {
-    match parse_effort(text) {
-        Some(layout) => classify_body(&layout.body),
+    match effort_flavor(text) {
+        Some(EffortFlavor::Legacy) => parse_effort_legacy(text)
+            .map(|layout| classify_body(&layout.body))
+            .unwrap_or(EffortState::Unknown),
+        Some(EffortFlavor::ModernChunk) => detect_effort_modern_chunk(text),
+        Some(EffortFlavor::ModernDaemon) => detect_effort_modern_daemon(text),
         None => EffortState::Unknown,
     }
+}
+
+fn detect_effort_modern_chunk(text: &str) -> EffortState {
+    if let Some((_spec, (outer_start, outer_end))) = modern_chunk_effort_span(text) {
+        let fragment = &text[outer_start..outer_end];
+        if fragment.contains("||/^(?:") {
+            return EffortState::Prefix;
+        }
+        if fragment.contains(GPT5_EFFORT_TEST) {
+            return EffortState::Pristine;
+        }
+        if fragment.starts_with("return ") && !fragment.starts_with("return function") {
+            return EffortState::All;
+        }
+    }
+    if let Some(spec) = reasoning_effort_spec_name(text) {
+        if text.contains(&format!("return {spec}")) && !text.contains(GPT5_EFFORT_TEST) {
+            return EffortState::All;
+        }
+    }
+    EffortState::Unknown
+}
+
+fn reasoning_effort_spec_name(text: &str) -> Option<String> {
+    let spec_prefix_at = text.find(EFFORT_SPEC_PREFIX)?;
+    let const_at = text[..spec_prefix_at].rfind("const ")?;
+    let spec_start = const_at + "const ".len();
+    let spec_end = spec_start + text[spec_start..].find('=')?;
+    let spec = text[spec_start..spec_end].trim();
+    if spec.is_empty() {
+        None
+    } else {
+        Some(spec.to_string())
+    }
+}
+
+fn detect_effort_modern_daemon(text: &str) -> EffortState {
+    if text.contains(&format!("return {EFFORT_GATE_DAEMON_PATCHED}")) {
+        return EffortState::All;
+    }
+    if text.contains(MODERN_DAEMON_GPT5_BODY) {
+        return EffortState::Pristine;
+    }
+    if text.contains("return OPENAI_GPT5_EFFORT") && !text.contains(MODERN_DAEMON_GPT5_BODY) {
+        return EffortState::All;
+    }
+    EffortState::Unknown
+}
+
+fn apply_effort_modern_chunk(text: &str, options: &PatchOptions) -> EffortOutcome {
+    let Some((spec, (outer_start, outer_end))) = modern_chunk_effort_span(text) else {
+        return EffortOutcome::AnchorMissing;
+    };
+
+    let desired_state = match options.scope {
+        EffortScope::All => EffortState::All,
+        EffortScope::Prefix => EffortState::Prefix,
+    };
+
+    let current = detect_effort_modern_chunk(text);
+    if current == desired_state && !values_need_rewrite(text, &spec, &options.values) && !needs_gate_patch(text, options) {
+        return EffortOutcome::Already(desired_state);
+    }
+
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+
+    match options.scope {
+        EffortScope::All => {
+            edits.push((outer_start, outer_end, format!("return {spec}")));
+            notes.push("匹配函数改为 all 形态 (host chunk)".into());
+        }
+        EffortScope::Prefix => {
+            let old = format!(r"if(/^gpt-5(?:\.\d+)?$/u.test(t))return {spec}");
+            let Some(rel) = text[outer_start..outer_end].find(&old) else {
+                return EffortOutcome::AnchorMissing;
+            };
+            let at = outer_start + rel;
+            edits.push((at, at + old.len(), build_body("t", &spec, options)));
+            notes.push("匹配函数改为 prefix 形态 (host chunk)".into());
+        }
+    }
+
+    if let Some((start, end, replacement)) = rewrite_values_for_spec(text, &spec, &options.values) {
+        edits.push((start, end, replacement));
+        notes.push(format!("档位改为 [{}]", options.values.join(",")));
+    }
+
+    if options.remove_gate {
+        if let Some(at) = text.find(EFFORT_GATE_PRISTINE) {
+            edits.push((at, at + EFFORT_GATE_PRISTINE.len(), EFFORT_GATE_PATCHED.to_string()));
+            notes.push("移除 api_types 前置条件".into());
+        }
+    }
+
+    apply_edits(text, edits, desired_state, notes)
+}
+
+fn modern_chunk_effort_span(text: &str) -> Option<(String, (usize, usize))> {
+    let spec = reasoning_effort_spec_name(text)?;
+    let outer_start = text.find(MODERN_CHUNK_EFFORT_OUTER)?;
+    let outer_end = outer_start + text[outer_start..].find(MODERN_CHUNK_EFFORT_END)? + MODERN_CHUNK_EFFORT_END.len();
+    Some((spec, (outer_start, outer_end)))
+}
+
+fn apply_effort_modern_daemon(text: &str, options: &PatchOptions) -> EffortOutcome {
+    let desired_state = match options.scope {
+        EffortScope::All => EffortState::All,
+        EffortScope::Prefix => EffortState::Prefix,
+    };
+
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+
+    let current = detect_effort_modern_daemon(text);
+
+    if options.scope == EffortScope::All {
+        if let Some(at) = text.find(MODERN_DAEMON_GPT5_BODY) {
+            if current != EffortState::All {
+                edits.push((at, at + MODERN_DAEMON_GPT5_BODY.len(), "return OPENAI_GPT5_EFFORT".into()));
+                notes.push("matcher 改为全模型 (daemon)".into());
+            }
+        } else if current != EffortState::All {
+            return EffortOutcome::AnchorMissing;
+        }
+    } else if let Some(at) = text.find(MODERN_DAEMON_GPT5_BODY) {
+        let replacement = format!(
+            r"if(/^gpt-5(?:\.\d+)?$/u.test(normalized)||/^(?:{})/u.test(normalized))return OPENAI_GPT5_EFFORT",
+            options.prefixes
+        );
+        edits.push((at, at + MODERN_DAEMON_GPT5_BODY.len(), replacement));
+        notes.push("matcher 改为 prefix (daemon)".into());
+    }
+
+    if let Some((start, end, replacement)) = rewrite_values_for_spec(text, "OPENAI_GPT5_EFFORT", &options.values) {
+        edits.push((start, end, replacement));
+        notes.push(format!("档位改为 [{}]", options.values.join(",")));
+    }
+
+    if options.remove_gate {
+        if let Some(at) = text.find(EFFORT_GATE_DAEMON_PRISTINE) {
+            edits.push((at, at + EFFORT_GATE_DAEMON_PRISTINE.len(), EFFORT_GATE_DAEMON_PATCHED.to_string()));
+            notes.push("移除 api_types 前置条件 (daemon)".into());
+        }
+    }
+
+    if edits.is_empty() {
+        return EffortOutcome::Already(current);
+    }
+
+    apply_edits(text, edits, desired_state, notes)
+}
+
+fn needs_gate_patch(text: &str, options: &PatchOptions) -> bool {
+    options.remove_gate && text.contains(EFFORT_GATE_PRISTINE)
+}
+
+fn values_need_rewrite(text: &str, spec: &str, values: &[String]) -> bool {
+    rewrite_values_for_spec(text, spec, values).is_some()
+}
+
+fn rewrite_values_for_spec(text: &str, spec: &str, values: &[String]) -> Option<(usize, usize, String)> {
+    if let Some(hit) = rewrite_values(text, spec, values) {
+        return Some(hit);
+    }
+    let head = format!("{spec}={EFFORT_SPEC_PREFIX}");
+    let spec_prefix_at = text.find(&head)?;
+    let values_start = spec_prefix_at + head.len();
+    let values_end = values_start + text[values_start..].find(EFFORT_VALUES_SUFFIX)?;
+    let quoted: Vec<String> = values.iter().map(|v| format!("\"{v}\"")).collect();
+    let replacement = quoted.join(",");
+    if &text[values_start..values_end] == replacement {
+        return None;
+    }
+    Some((values_start, values_end, replacement))
+}
+
+fn apply_edits(text: &str, mut edits: Vec<(usize, usize, String)>, state: EffortState, notes: Vec<String>) -> EffortOutcome {
+    if edits.is_empty() {
+        return EffortOutcome::Already(state);
+    }
+    edits.sort_by_key(|(start, _, _)| *start);
+    let mut out = text.to_string();
+    for (start, end, replacement) in edits.into_iter().rev() {
+        out.replace_range(start..end, &replacement);
+    }
+    EffortOutcome::Changed { text: out, state, notes }
 }
 
 fn run_node_check(path: &Path) -> Option<String> {
@@ -621,6 +972,78 @@ fn timestamp() -> String {
 ///
 /// 先按文件长度预留缓冲，避免默认实现那种分段扩容 + 反复重新分配；
 /// 这两个 bundle 分别是 10 MB 和 5 MB，预留能省掉一轮拷贝。
+pub fn discover_bundles(app_dir: &Path) -> Vec<Bundle> {
+    use std::path::PathBuf;
+
+    let extensions = app_dir.join("resources").join("app").join("extensions");
+    let mut paths: Vec<PathBuf> = Vec::new();
+
+    for ext_dir in ["cursor-agent-exec", "cursor-local-agent-runtime"] {
+        let main = extensions.join(ext_dir).join("dist").join("main.js");
+        if main.is_file() {
+            paths.push(main);
+        }
+    }
+
+    let host_dist = extensions.join("cursor-agent-host").join("dist");
+    if host_dist.is_dir() {
+        let daemon = host_dist
+            .join("agent-host-daemon")
+            .join("dist")
+            .join("bin")
+            .join("daemon.cjs");
+        if daemon.is_file() {
+            paths.push(daemon);
+        }
+        if let Ok(entries) = std::fs::read_dir(&host_dist) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().is_some_and(|ext| ext == "js")
+                    && path
+                        .file_stem()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|stem| !stem.is_empty() && stem.chars().all(|ch| ch.is_ascii_digit()))
+                {
+                    paths.push(path);
+                }
+            }
+        }
+    }
+
+    paths.sort();
+    paths.dedup();
+
+    let mut bundles = Vec::new();
+    for path in paths {
+        let Ok(text) = read_bundle_text(&path) else { continue };
+        if protocol_flavor(&text).is_some() || effort_flavor(&text).is_some() {
+            bundles.push(Bundle {
+                tag: bundle_tag(&path),
+                path,
+            });
+        }
+    }
+    bundles
+}
+
+fn bundle_tag(path: &Path) -> String {
+    if path.file_name().is_some_and(|name| name == "daemon.cjs") {
+        return "daemon".into();
+    }
+    if path.file_name().is_some_and(|name| name == "main.js") {
+        if let Some(ext_name) = path
+            .parent()
+            .and_then(|dist| dist.parent())
+            .and_then(|ext| ext.file_name())
+        {
+            return ext_name.to_string_lossy().into_owned();
+        }
+    }
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
+
 fn read_bundle_text(path: &Path) -> std::io::Result<String> {
     use std::io::Read;
 
@@ -737,7 +1160,7 @@ mod tests {
     #[test]
     fn rewrites_values() {
         let text = bundle_text(r#"if(/^gpt-5(?:\.\d+)?$/u.test(t))return w"#);
-        let layout = parse_effort(&text).expect("parse");
+        let layout = parse_effort_legacy(&text).expect("parse");
         println!(
             "matcher={} spec={} inner={} body={:?} inner_end={} body_end={}",
             layout.matcher, layout.spec, layout.inner, layout.body, layout.inner_end, layout.body_end
@@ -845,6 +1268,36 @@ mod tests {
         // 长度变化只来自档位字符串，不应该丢内容
         assert!(text.len() < REAL.len() + 32);
         assert!(text.len() > REAL.len() - 64);
+    }
+
+    /// 3.36 agent-host chunk：protocol v2 + effort matcher
+    #[test]
+    fn patches_modern_host_snippet() {
+        const PROTO: &str = concat!(
+            r##"contextLength,r=e.apiBackend??"responses",i=function(e,t){return"chat_completions"===t?(0,ae.O0)(e,!0):(0,ae.O$)(e)}"##,
+            r##"(function(){return 1})()"##
+        );
+        assert_eq!(detect_protocol(PROTO), ProtocolState::Pristine);
+        let ProtocolOutcome::Changed { text, .. } = apply_protocol(PROTO, "api.example.com") else {
+            panic!("v2 apply");
+        };
+        assert!(text.contains(r#"(e.baseUrl??"").includes("api.example.com")"#));
+        assert_eq!(detect_protocol(&text), ProtocolState::Patched);
+
+        const EFFORT: &str = concat!(
+            r##"const f={param:"reasoning_effort",values:["low","medium","high","xhigh"],defaultValue:"medium"};"##,
+            r##"return function(e){const t=function(e){let t=e.trim().toLowerCase();const n=t.lastIndexOf("/");-1!==n&&(t=t.slice(n+1));const o=t.indexOf("@");return-1!==o&&(t=t.slice(0,o)),t}(e);if(/^gpt-5(?:\.\d+)?$/u.test(t))return f}(e.id)}"##
+        );
+        assert_eq!(detect_effort(EFFORT), EffortState::Pristine);
+        let EffortOutcome::Changed { text: next, state, .. } =
+            apply_effort(EFFORT, &PatchOptions::default())
+        else {
+            panic!("modern chunk effort");
+        };
+        assert_eq!(state, EffortState::All);
+        assert_eq!(detect_effort(&next), EffortState::All);
+        assert!(next.contains("return f"));
+        assert!(!next.contains("gpt-5"));
     }
 
     /// 真实片段里的协议兜底分支

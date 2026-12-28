@@ -1,6 +1,6 @@
 # YumeByokForCursor
 
-`ybc.exe` configures Cursor BYOK providers, enables the Responses protocol, and unlocks reasoning effort for all models. Windows x64 only; tested with Cursor 3.30.14.
+`ybc.exe` configures Cursor BYOK providers, enables the Responses protocol, and unlocks reasoning effort for all models. Windows x64 only; tested with Cursor 3.30.14 and 3.36.16.
 
 ## Usage
 
@@ -58,16 +58,25 @@ Stored in `%USERPROFILE%\.config\ybc`:
 
 Overrides: `YBC_APP_DIR` (installation), `YBC_DATA_DIR` (user data), `YBC_CONFIG_DIR` (tool configuration), and `YBC_STATE_DB` (database).
 
-Both `cursor-agent-exec` and `cursor-local-agent-runtime` are patched. Patching checks JavaScript syntax with `node --check` when Node.js is available and restores the affected file if that check fails. A patch failure prevents provider activation.
+`ybc` discovers patch targets by content under the Cursor install:
+
+| Cursor era | Typical targets |
+| --- | --- |
+| 3.30.x | `cursor-agent-exec` and `cursor-local-agent-runtime` → `dist/main.js` |
+| 3.36+ | `cursor-agent-host/dist/<chunk>.js` (e.g. `3905.js`) and `cursor-agent-host/dist/agent-host-daemon/dist/bin/daemon.cjs` |
+
+Webpack chunk numbers can change between releases; discovery does not hard-code the chunk name. Patching checks JavaScript syntax with `node --check` when Node.js is available and restores the affected file if that check fails. A patch failure prevents provider activation.
 
 ## Lines the patch changes
 
-Both bundles get the same edits; only the minified variable names differ:
-
-- `resources\app\extensions\cursor-agent-exec\dist\main.js`
-- `resources\app\extensions\cursor-local-agent-runtime\dist\main.js`
+### 3.30.x (`main.js` bundles)
 
 Diffs below come from `cursor-agent-exec` (variables `r`/`w`; the other uses `n`/`y`). The files are minified single lines; they are wrapped here for reading only.
+
+### 3.36+ (`agent-host`)
+
+- **Protocol (v2):** when the provider `baseUrl` host matches `--host-pattern`, force `apiBackend` to `"responses"` instead of defaulting to chat completions on that route.
+- **Effort:** same intent as 3.30 (unlock reasoning effort, optional gate removal); matchers live in the host chunk and in `daemon.cjs`.
 
 Protocol fallback branch (the host comes from the selected provider URL):
 

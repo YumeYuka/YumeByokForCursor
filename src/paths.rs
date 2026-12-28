@@ -70,19 +70,9 @@ impl Paths {
         self.config_dir.join("db-backups")
     }
 
-    /// 需要打补丁的两个扩展 bundle
+    /// 扫描安装目录，返回带可识别锚点的 bundle（3.30 与 3.36+ 自动判别）
     pub fn bundles(&self) -> Vec<Bundle> {
-        let extensions = self.app_dir.join("resources").join("app").join("extensions");
-        vec![
-            Bundle {
-                tag: "agent-exec",
-                path: extensions.join("cursor-agent-exec").join("dist").join("main.js"),
-            },
-            Bundle {
-                tag: "local-agent-runtime",
-                path: extensions.join("cursor-local-agent-runtime").join("dist").join("main.js"),
-            },
-        ]
+        crate::patch::discover_bundles(&self.app_dir)
     }
 
     /// Cursor 主程序路径（用于提示）
@@ -120,7 +110,7 @@ fn select_app_dir(running: Vec<PathBuf>, installed: Vec<PathBuf>) -> Result<Opti
 
 #[derive(Debug, Clone)]
 pub struct Bundle {
-    pub tag: &'static str,
+    pub tag: String,
     pub path: PathBuf,
 }
 
