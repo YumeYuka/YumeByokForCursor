@@ -13,6 +13,9 @@ use crate::crypto;
 use crate::db::Database;
 use crate::paths::Paths;
 
+/// Magpie 本地 OpenAI 兼容网关（与 magpie-agent-cursor-bridge 默认一致）
+pub const MAGPIE_BASE_URL: &str = "http://127.0.0.1:3425/v1";
+
 /// 配置里新增字段时保持向后兼容
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Provider {

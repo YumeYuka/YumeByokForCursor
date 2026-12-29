@@ -1,6 +1,6 @@
 //! Cursor BYOK 辅助工具：`ybc`
 //!
-//! - `apply` / `revert` / `status`：给两个扩展 bundle 打协议与思考等级补丁
+//! - `apply` / `revert` / `status`：给 cursor-agent-host bundle 打协议、思考等级与 Magpie 目录补丁
 //! - `list` / `show` / `add` / `use` / `remove`：供应商清单与切换
 //! - `doctor`：环境自检
 
@@ -13,14 +13,17 @@ mod providers;
 
 use std::process::ExitCode;
 
-use patch::{EffortScope, EffortState, PatchKind, PatchOptions, Patcher, ProtocolState};
+use patch::{CatalogState, EffortScope, EffortState, PatchKind, PatchOptions, Patcher, ProtocolState};
 use paths::Paths;
 use providers::{Provider, ProviderBook};
 
 const USAGE: &str = "\
-ybc - Cursor BYOK 辅助工具
+ybc - Cursor BYOK 辅助工具（Cursor 3.36+ / Magpie）
 
-供应商（日常用这两个）:
+快捷:
+  ybc magpie [--api-key <key>]            对接本机 Magpie http://127.0.0.1:3425/v1 并打全部补丁
+
+供应商:
   ybc set --base-url <url> --api-key <key> [name]   设置供应商并自动打全部补丁
   ybc set --base-url <url>                          只换端点，Key 沿用上次
   ybc set [name] --api-key <key>                    只换 Key
@@ -37,7 +40,7 @@ ybc - Cursor BYOK 辅助工具
   ybc doctor                                        环境自检
 
 补丁选项:
-  --patch <protocol|effort|all>       默认 all
+  --patch <protocol|effort|catalog|all>  默认 all（含 Magpie /models 目录字段）
   --host-pattern <host>               协议补丁匹配的 baseUrl 片段
   --effort-scope <all|prefix>         默认 all
   --effort-exclude <regex>            all 模式下排除的模型前缀
@@ -77,7 +80,10 @@ fn main() -> ExitCode {
 fn run(args: &[String]) -> Result<(), String> {
     let command = args[0].as_str();
     let flags = Flags::parse(&args[1..])?;
-    let paths = Paths::resolve(matches!(command, "status" | "apply" | "revert" | "doctor" | "set" | "use"))?;
+    let paths = Paths::resolve(matches!(
+        command,
+        "status" | "apply" | "revert" | "doctor" | "set" | "use" | "magpie"
+    ))?;
 
     match command {
         "status" => cmd_status(&paths, &flags),
@@ -90,6 +96,7 @@ fn run(args: &[String]) -> Result<(), String> {
         "add" => cmd_add(&paths, &flags),
         "use" => cmd_use(&paths, &flags),
         "remove" => cmd_remove(&paths, &flags),
+        "magpie" => cmd_magpie(&paths, &flags),
         other => Err(format!("未知命令: {other}\n\n{USAGE}")),
     }
 }
@@ -146,6 +153,7 @@ fn cmd_status(paths: &Paths, flags: &Flags) -> Result<(), String> {
         }
         println!("  protocol  {}", status.protocol.label());
         println!("  effort    {}", status.effort.label());
+        println!("  catalog   {}", status.catalog.label());
         println!("  path      {}", status.path.display());
         if let Some(sha) = &status.sha256 {
             println!("  sha256    {sha}");
@@ -176,6 +184,11 @@ fn apply_patches(paths: &Paths, options: &PatchOptions, kinds: &[PatchKind]) -> 
     }
     if needs_effort && !bundles.iter().any(|bundle| patcher.status(bundle).effort != EffortState::Unknown) {
         return Err("当前安装里没有可识别的 effort 锚点".into());
+    }
+    let needs_catalog = kinds.iter().any(|kind| *kind == PatchKind::Catalog);
+    if needs_catalog && !bundles.iter().any(|bundle| patcher.status(bundle).catalog != CatalogState::Unknown)
+    {
+        return Err("当前安装里没有可识别的 catalog 锚点（需要 cursor-agent-host 数字 chunk）".into());
     }
 
     println!("安装目录: {}", paths.app_dir.display());
@@ -501,7 +514,7 @@ fn apply_provider(
 
     let mut options = patch_options(flags)?;
     options.host_pattern = host_of(&provider.base_url);
-    apply_patches(paths, &options, &[PatchKind::Protocol, PatchKind::Effort])?;
+    apply_patches(paths, &options, &[PatchKind::Protocol, PatchKind::Effort, PatchKind::Catalog])?;
 
     let report = providers::switch_to(paths, provider, !flags.has("keep-catalog"))?;
 
@@ -535,6 +548,28 @@ fn host_of(base_url: &str) -> String {
     } else {
         host.to_string()
     }
+}
+
+/// 一键对接本机 Magpie 网关（默认 127.0.0.1:3425/v1），并打 protocol + effort + catalog 补丁。
+fn cmd_magpie(paths: &Paths, flags: &Flags) -> Result<(), String> {
+    let mut book = load_book(paths)?;
+    let previous = book.providers.get("magpie").cloned();
+    let provider = Provider {
+        base_url: providers::MAGPIE_BASE_URL.to_string(),
+        api_key: flags
+            .value("api-key")
+            .map(str::to_string)
+            .or_else(|| previous.as_ref().and_then(|p| p.api_key.clone())),
+        default_model: flags
+            .value("default-model")
+            .map(str::to_string)
+            .or_else(|| previous.as_ref().and_then(|p| p.default_model.clone())),
+        clear_catalog: true,
+        note: Some("Magpie 本地网关 (magpie-agent-cursor-bridge)".into()),
+    };
+    book.providers.insert("magpie".to_string(), provider.clone());
+    book.save(&paths.providers_file())?;
+    apply_provider(paths, &mut book, "magpie", &provider, flags)
 }
 
 fn cmd_remove(paths: &Paths, flags: &Flags) -> Result<(), String> {

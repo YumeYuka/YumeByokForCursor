@@ -1,130 +1,79 @@
 # YumeByokForCursor
 
-`ybc.exe` configures Cursor BYOK providers, enables the Responses protocol, and unlocks reasoning effort for all models. Windows x64 only; tested with Cursor 3.30.14 and 3.36.16.
+`ybc.exe` 为 **Cursor 3.36+** 配置 BYOK，并针对 [Magpie](https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced) 一类网关打补丁：强制 **Responses** 协议、全模型 **思考等级**，以及 `/v1/models` 里的 **上下文窗口 / Fast（`service_tiers`）** 等字段。
 
-## Usage
+默认 Magpie 端点：`http://127.0.0.1:3425/v1`。
 
-Quit Cursor first. For a System install, use an administrator PowerShell.
+仅 Windows x64；在 Cursor 3.36.16 上验证。
 
-```powershell
-# Save and activate a provider, applying all patches
-ybc set work --base-url https://api.example.com/v1 --api-key sk-xxxx
+## 用法
 
-# Change only the URL, keeping the current key
-ybc set --base-url https://api.other.com/v1
-
-# Change only the saved provider's key
-ybc set work --api-key sk-yyyy
-
-# Switch back, applying all patches for this provider
-ybc use work
-```
-
-Omit the provider name to use its URL host as the name. `set` and `use` patch both bundles using the provider URL, update Cursor configuration, and clear the model cache. Add `--keep-catalog` to keep the cache. Launch Cursor afterwards.
+先完全退出 Cursor。系统级安装（`Program Files`）需**管理员** PowerShell。
 
 ```powershell
-ybc list         # Current configuration and saved providers
-ybc show work    # Show one provider
-ybc remove work  # Remove a saved provider
-ybc status       # Check patches and target installation
-ybc revert       # Restore JS backups
-ybc doctor       # Check the environment
-ybc --help       # Manual patch commands and options
+# 一键接本机 Magpie 并打全部补丁（protocol + effort + catalog）
+ybc magpie --api-key <你的-key>
+
+# 或手动指定端点
+ybc set --base-url http://127.0.0.1:3425/v1 --api-key sk-xxxx
+
+ybc use magpie
 ```
 
-After a Cursor update, run `ybc use work` again to reapply the patches.
+`set` / `use` / `magpie` 会按供应商 URL 的 host 打补丁、写入 Cursor 配置，并默认清空模型缓存（可用 `--keep-catalog` 保留）。完成后重新启动 Cursor。
 
-## Cursor installation
+```powershell
+ybc list
+ybc status          # protocol / effort / catalog 状态
+ybc doctor
+ybc revert
+ybc --help
+```
 
-| Windows x64 | Download |
+Cursor 升级后请再执行一次 `ybc magpie` 或 `ybc use <名>` 以重新打补丁。
+
+## 补丁目标
+
+仅扫描 `cursor-agent-host`：
+
+- `extensions/cursor-agent-host/dist/<数字>.js` — protocol v2、Magpie 模型目录解析、effort matcher
+- `extensions/cursor-agent-host/dist/agent-host-daemon/dist/bin/daemon.cjs` — effort（daemon）
+
+按文件内容发现锚点，不硬编码 chunk 编号。
+
+### Catalog（对齐 magpie-agent-cursor-bridge）
+
+从 Magpie `/models` 读入并映射到 Cursor catalog：
+
+| Magpie 字段 | 作用 |
 | --- | --- |
-| User | [Installer](https://api2.cursor.sh/updates/download/golden/win32-x64-user/cursor-local/latest) |
-| System | [Installer](https://api2.cursor.sh/updates/download/golden/win32-x64/cursor-local/latest) |
+| `reasoning_levels` | `capabilities.reasoning_effort` + `supports_reasoning` |
+| `context_window` / `max_context_window` | 上下文与 long context 阈值 |
+| `native_endpoints` | `api_types`（含 `openai_responses`） |
+| `service_tiers` | Fast 等档位（API 无 `ultraFast` 字段时由 `service_tiers` 提供） |
 
-The tool detects the running installation, then checks User and System locations. If multiple installations are found, specify the target:
+### Effort 默认档位
+
+`none, low, medium, high, xhigh, max`（可用 `--effort-values` 覆盖）。
+
+### Protocol
+
+当 `baseUrl` 包含 `127.0.0.1`（或 `--host-pattern`）时强制 `responses`。
+
+## 安装路径
 
 ```powershell
 $env:YBC_APP_DIR = 'C:\Program Files\cursor'
 ybc status
 ```
 
-## Configuration and backups
+配置与备份：`%USERPROFILE%\.config\ybc`（`providers.yaml`、JS/DB 备份）。
 
-Stored in `%USERPROFILE%\.config\ybc`:
+## 构建
 
-- `providers.yaml`: saved providers and plaintext API keys. Keys are encrypted when written to Cursor.
-- `js-backups\<install-id>\`: JS backups, separated by installation. Older backups directly under `js-backups` are not restored automatically.
-- `db-backups\`: database backups taken before switching providers.
-
-Overrides: `YBC_APP_DIR` (installation), `YBC_DATA_DIR` (user data), `YBC_CONFIG_DIR` (tool configuration), and `YBC_STATE_DB` (database).
-
-`ybc` discovers patch targets by content under the Cursor install:
-
-| Cursor era | Typical targets |
-| --- | --- |
-| 3.30.x | `cursor-agent-exec` and `cursor-local-agent-runtime` → `dist/main.js` |
-| 3.36+ | `cursor-agent-host/dist/<chunk>.js` (e.g. `3905.js`) and `cursor-agent-host/dist/agent-host-daemon/dist/bin/daemon.cjs` |
-
-Webpack chunk numbers can change between releases; discovery does not hard-code the chunk name. Patching checks JavaScript syntax with `node --check` when Node.js is available and restores the affected file if that check fails. A patch failure prevents provider activation.
-
-## Lines the patch changes
-
-### 3.30.x (`main.js` bundles)
-
-Diffs below come from `cursor-agent-exec` (variables `r`/`w`; the other uses `n`/`y`). The files are minified single lines; they are wrapped here for reading only.
-
-### 3.36+ (`agent-host`)
-
-- **Protocol (v2):** when the provider `baseUrl` host matches `--host-pattern`, force `apiBackend` to `"responses"` instead of defaulting to chat completions on that route.
-- **Effort:** same intent as 3.30 (unlock reasoning effort, optional gate removal); matchers live in the host chunk and in `daemon.cjs`.
-
-Protocol fallback branch (the host comes from the selected provider URL):
-
-```diff
--return r.includes("codex")?"responses":"chat_completions"
-+return r.includes("codex")||(t??"").includes("api.example.com")?"responses":"chat_completions"
+```powershell
+cargo build --release
 ```
 
-Reasoning-effort matcher (`--effort-scope all`, the default):
+需要 Node.js 时用于 `node --check` 校验补丁后的 JS。
 
-```diff
--if(/^gpt-5(?:\.\d+)?$/u.test(t))return w
-+return w
-```
-
-With `--effort-scope prefix`:
-
-```diff
-+if(/^gpt-5(?:\.\d+)?$/u.test(t)||/^(?:glm|kimi|deepseek|hy|minimax|mimo|step|space-bunny)/u.test(t))return w
-```
-
-With `--effort-exclude "gemini|grok"`:
-
-```diff
-+if(!/^(?:gemini|grok)/u.test(t))return w
-```
-
-Removing the `api_types` precondition:
-
-```diff
--return!0===e.extendedCapabilitiesDetected?t.effort:void 0
-+return t.effort
-```
-
-Call site:
-
-```diff
--return v(e.id)}(e)
-+return w}(e)
-```
-
-Tiers change only with `--effort-values`:
-
-```diff
--values:["low","medium","high","xhigh"]
-+values:["none","low","medium","high","xhigh","max"]
-```
-
-Untouched: `output_config.effort` (Anthropic), `minimal`-based `reasoning_effort` (Grok), `product.json`, the workbench bundle, and the `/models` probing logic.
-
-`product.json` checksums do not cover `extensions/*`, so editing these two bundles does not trip an integrity check.
