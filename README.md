@@ -1,104 +1,173 @@
 # YumeByokForCursor
 
-`ybc.exe` 为 **Cursor 3.36+** 配置 BYOK，并针对 [Magpie](https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced) 一类网关打补丁：强制 **Responses** 协议、全模型 **思考等级**，以及 `/v1/models` 里的 **上下文窗口 / Fast（`service_tiers`）** 等字段。
+`ybc.exe` configures Cursor BYOK providers, enables the Responses protocol, unlocks reasoning effort for all models, and patches Magpie-style `/v1/models` catalog fields (context window, Fast / `service_tiers`, reasoning levels). Windows x64 only; tested with Cursor 3.36.16.
 
-默认 Magpie 端点：`http://127.0.0.1:3425/v1`。
+Default Magpie endpoint: `http://127.0.0.1:3425/v1`.
 
-仅 Windows x64；在 Cursor 3.36.16 上验证。
+## Usage
 
-## 用法
-
-先完全退出 Cursor。系统级安装（`Program Files`）需**管理员** PowerShell。
+Quit Cursor first. For a System install, use an administrator PowerShell.
 
 ```powershell
-# 一键接本机 Magpie 并打全部补丁（protocol + effort + catalog）
-ybc magpie --api-key <你的-key>
+# Connect to local Magpie and apply every patch (protocol + effort + catalog)
+ybc magpie --api-key sk-xxxx
 
-# 或手动指定端点
+# Or configure an endpoint manually
 ybc set --base-url http://127.0.0.1:3425/v1 --api-key sk-xxxx
 
 ybc use magpie
 ```
 
-`set` / `use` / `magpie` 会按供应商 URL 的 host 打补丁、写入 Cursor 配置，并默认清空模型缓存（可用 `--keep-catalog` 保留）。完成后重新启动 Cursor。
+`set`, `use` and `magpie` patch the bundles for the provider URL host, update Cursor configuration, and clear the model cache. Add `--keep-catalog` to keep the cache. Launch Cursor afterwards.
 
 ```powershell
-ybc list
-ybc status          # protocol / effort / catalog 状态
-ybc doctor
-ybc revert
-ybc --help
+ybc list         # Current configuration and saved providers
+ybc show work    # Show one provider
+ybc remove work  # Remove a saved provider
+ybc status       # Check protocol / effort / catalog patches and target installation
+ybc revert       # Restore JS backups
+ybc doctor       # Check the environment
+ybc --help       # Manual patch commands and options
 ```
 
-Cursor 升级后请再执行一次 `ybc magpie` 或 `ybc use <名>` 以重新打补丁。
+After a Cursor update, run `ybc magpie` or `ybc use <name>` again to reapply the patches.
 
-## Cursor Private Inference（本地模式）
+## Cursor Private Inference (local mode)
 
-如果装的是 `Cursor Private Inference.exe`，它不读取普通 BYOK 的 `state.vscdb`，而是读取 `C:\ProgramData\Cursor\private-inference.toml`，并带有 local-mode、团队权限、服务器 `AdmitRun` 等额外校验。完整可用需要以下两层：
+If you run `Cursor Private Inference.exe`, it does not read the regular BYOK `state.vscdb`. It reads `C:\ProgramData\Cursor\private-inference.toml` and adds local-mode, team permission, and server `AdmitRun` checks. A working setup needs both layers:
 
-1. **本地模式补丁（管理员）**：完全退出 Cursor，执行 `C:\Users\YumeYuka\Development\cursor-local-mode-patch\apply.bat`（脚本源码：`scripts/cursor_local_mode_patch.py`）。它会：
-   - 打开 12 个 bundle 的 `localMode` 构建标志
-   - 打开扩展宿主 / workbench / agent-host / daemon 的 private-inference 团队门禁
-   - 把服务器 `PrivateInferenceService/AdmitRun` 替换为本地 admission，并用 Cursor 内置的 `Fs.metadata.promptModelMetadata` + `Wt` 生成本地 `resolvedModelMetadata`
-   - 把 Magpie 声明的推理档位扩展为 Cursor 标准档位 `none / low / medium / high / xhigh / max`（Magpie 网关会把未声明档位归一到上游支持档位）
-   - 把 `/v1/models` 的 `service_tiers` 透传到私有推理模型选择器：支持 Fast 的模型显示 `Fast`，`gpt-6.2-sol` 等同时显示 `Ultrafast`；提交时通过请求字段 `service_tier` 传给 Magpie。若带鉴权的 `/models` 响应省略了 `service_tiers` / `max_context_window`，会额外探测无鉴权目录并合并这两个字段
-   - 将 Magpie 的 `context_length` 作为默认上下文、`max_context_window` 作为完整上下文上限，并在 Context 菜单提供 Cursor 标准档位 `200K / 356K / 500K / 800K / 1M` 以及模型默认/完整窗口（例如 272K / 872K）
-   - 写入 `C:\ProgramData\Cursor\private-inference.toml`：动态网关 `show_listed_models = true`，指向当前 YBC 供应商（Magpie），Key 由 `private-inference.key` 提供
-   - 同步 `product.json` 校验和、语法检查，并备份到 `%USERPROFILE%\.config\ybc\js-backups\localmode-*`
-   - `apply.bat` 末尾会再调用 `ybc apply` 打 protocol / effort / catalog
-2. **YBC 补丁**：`ybc apply`（或 `ybc set --base-url http://127.0.0.1:3425/v1 --api-key ...`）。模型、上下文、思考档位、Fast 字段都从 Magpie `/v1/models` 动态获取，不需要在 Cursor UI 里手动添加网关或模型。
+1. **Local-mode patch (administrator):** quit Cursor completely and run `apply.bat` from the local-mode patch checkout (script source: `scripts/cursor_local_mode_patch.py`). It:
+   - enables the `localMode` build flag in 12 bundles;
+   - opens the private-inference team gates in the extension host, workbench, agent-host, and daemon;
+   - replaces the server `PrivateInferenceService/AdmitRun` call with local admission and builds `resolvedModelMetadata` using Cursor's built-in `Fs.metadata.promptModelMetadata` + `Wt`;
+   - expands Magpie reasoning levels to the Cursor standard tiers `none / low / medium / high / xhigh / max` (the Magpie gateway normalizes undeclared tiers to the upstream level);
+   - passes `/v1/models` `service_tiers` through to the private-inference model picker: models that support Fast show `Fast`, and `gpt-6.2-sol` and similar also show `Ultrafast`; the selected tier is sent to Magpie as `service_tier`. When an authenticated `/models` response omits `service_tiers` or `max_context_window`, the script probes the unauthenticated catalog and merges those fields;
+   - uses Magpie `context_length` as the default context and `max_context_window` as the full context limit, and offers Cursor preset tiers `200K / 356K / 500K / 800K / 1M` plus the model default/full windows (for example 272K / 872K) in the Context menu;
+   - writes `C:\ProgramData\Cursor\private-inference.toml` with a dynamic `show_listed_models = true` gateway pointing at the active YBC provider (Magpie); the key comes from `private-inference.key`;
+   - updates `product.json` checksums, runs syntax checks, and backs files up to `%USERPROFILE%\.config\ybc\js-backups\localmode-*`;
+   - `apply.bat` calls `ybc apply` at the end to apply protocol / effort / catalog patches.
+2. **YBC patches:** `ybc apply` (or `ybc set --base-url http://127.0.0.1:3425/v1 --api-key ...`). Models, context, effort tiers, and Fast fields are read dynamically from Magpie `/v1/models`; no manual gateway or model setup in the Cursor UI is needed.
 
-验证：
+Verify:
 
 ```powershell
 python scripts/cursor_local_mode_patch.py --status
 ybc status
 ```
 
-`restore.bat` 用于从最近一次 `localmode-*` 备份恢复本地模式文件。Cursor 升级会覆盖 `Program Files` 下的补丁，升级后重跑 `apply.bat`（管理员），然后重启 Cursor。
+`restore.bat` restores local-mode files from the latest `localmode-*` backup. A Cursor upgrade overwrites the files under `Program Files`; rerun `apply.bat` (administrator) afterwards and restart Cursor.
 
-## 补丁目标
+## Cursor installation
 
-仅扫描 `cursor-agent-host`：
-
-- `extensions/cursor-agent-host/dist/<数字>.js` — protocol v2、Magpie 模型目录解析、effort matcher
-- `extensions/cursor-agent-host/dist/agent-host-daemon/dist/bin/daemon.cjs` — effort（daemon）
-
-按文件内容发现锚点，不硬编码 chunk 编号。
-
-### Catalog（对齐 magpie-agent-cursor-bridge）
-
-从 Magpie `/models` 读入并映射到 Cursor catalog：
-
-| Magpie 字段 | 作用 |
+| Windows x64 | Download |
 | --- | --- |
-| `reasoning_levels` | `capabilities.reasoning_effort` + `supports_reasoning` |
-| `context_window` / `max_context_window` | 上下文与 long context 阈值 |
-| `native_endpoints` | `api_types`（含 `openai_responses`） |
-| `service_tiers` | Fast 等档位（API 无 `ultraFast` 字段时由 `service_tiers` 提供） |
+| User | [Installer](https://api2.cursor.sh/updates/download/golden/win32-x64-user/cursor-local/latest) |
+| System | [Installer](https://api2.cursor.sh/updates/download/golden/win32-x64/cursor-local/latest) |
 
-### Effort 默认档位
-
-`none, low, medium, high, xhigh, max`（可用 `--effort-values` 覆盖）。
-
-### Protocol
-
-当 `baseUrl` 包含 `127.0.0.1`（或 `--host-pattern`）时强制 `responses`。
-
-## 安装路径
+The tool detects the running installation, then checks User and System locations. If multiple installations are found, specify the target:
 
 ```powershell
 $env:YBC_APP_DIR = 'C:\Program Files\cursor'
 ybc status
 ```
 
-配置与备份：`%USERPROFILE%\.config\ybc`（`providers.yaml`、JS/DB 备份）。
+## Configuration and backups
 
-## 构建
+Stored in `%USERPROFILE%\.config\ybc`:
+
+- `providers.yaml`: saved providers and plaintext API keys. Keys are encrypted when written to Cursor.
+- `js-backups\<install-id>\`: JS backups, separated by installation. Older backups directly under `js-backups` are not restored automatically.
+- `db-backups\`: database backups taken before switching providers.
+
+Overrides: `YBC_APP_DIR` (installation), `YBC_DATA_DIR` (user data), `YBC_CONFIG_DIR` (tool configuration), and `YBC_STATE_DB` (database).
+
+## Patch targets
+
+Only `cursor-agent-host` is scanned:
+
+- `extensions/cursor-agent-host/dist/<chunk>.js` (for example `3905.js`): protocol v2, Magpie catalog parsing, effort matcher.
+- `extensions/cursor-agent-host/dist/agent-host-daemon/dist/bin/daemon.cjs`: effort (daemon).
+
+Targets are discovered by file content; chunk numbers are not hard-coded. Patching checks JavaScript syntax with `node --check` when Node.js is available and restores the affected file if that check fails. A patch failure prevents provider activation.
+
+### Catalog (aligned with magpie-agent-cursor-bridge)
+
+Read from Magpie `/models` and mapped into the Cursor catalog:
+
+| Magpie field | Effect |
+| --- | --- |
+| `reasoning_levels` | `capabilities.reasoning_effort` + `supports_reasoning` |
+| `context_window` / `max_context_window` | context window and long context threshold |
+| `native_endpoints` | `api_types` (including `openai_responses`) |
+| `service_tiers` | Fast and other tiers (used when the API has no `ultraFast` field) |
+
+### Effort defaults
+
+`none, low, medium, high, xhigh, max` (override with `--effort-values`).
+
+### Protocol
+
+Force `responses` when the provider `baseUrl` contains `127.0.0.1` (or matches `--host-pattern`).
+
+### Protocol fallback branch
+
+The host comes from the selected provider URL:
+
+```diff
+-return r.includes("codex")?"responses":"chat_completions"
++return r.includes("codex")||(t??"").includes("api.example.com")?"responses":"chat_completions"
+```
+
+### Reasoning-effort matcher
+
+With `--effort-scope all` (the default):
+
+```diff
+-if(/^gpt-5(?:\.\d+)?$/u.test(t))return w
++return w
+```
+
+With `--effort-scope prefix`:
+
+```diff
++if(/^gpt-5(?:\.\d+)?$/u.test(t)||/^(?:glm|kimi|deepseek|hy|minimax|mimo|step|space-bunny)/u.test(t))return w
+```
+
+With `--effort-exclude "gemini|grok"`:
+
+```diff
++if(!/^(?:gemini|grok)/u.test(t))return w
+```
+
+Removing the `api_types` precondition:
+
+```diff
+-return!0===e.extendedCapabilitiesDetected?t.effort:void 0
++return t.effort
+```
+
+Call site:
+
+```diff
+-return v(e.id)}(e)
++return w}(e)
+```
+
+Tiers change only with `--effort-values`:
+
+```diff
+-values:["low","medium","high","xhigh"]
++values:["none","low","medium","high","xhigh","max"]
+```
+
+Untouched: `output_config.effort` (Anthropic), `minimal`-based `reasoning_effort` (Grok), `product.json`, the workbench bundle, and the `/models` probing logic.
+
+`product.json` checksums do not cover `extensions/*`, so editing these bundles does not trip an integrity check.
+
+## Build
 
 ```powershell
 cargo build --release
 ```
 
-需要 Node.js 时用于 `node --check` 校验补丁后的 JS。
-
+Node.js is needed for `node --check` on patched JS.
